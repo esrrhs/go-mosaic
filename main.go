@@ -669,9 +669,19 @@ func genTarget(srcimg image.Image, target string, workernum int, database string
 		loggo.Error("gen_target Open database fail %s %s", database, err)
 		return err
 	}
-	defer db.Close()
 
 	bucketName := "FileInfo" + libname + strconv.Itoa(pixelsize)
+
+	// Load FileInfo into an ephemeral in-memory color index once so matching
+	// does not gob-decode and scan the whole bolt bucket per unique color.
+	colorIndex, err := buildColorIndexFromDB(db, bucketName)
+	db.Close()
+	if err != nil {
+		loggo.Error("gen_target build color index fail %s %s", database, err)
+		return err
+	}
+	loggo.Info("gen_target color index ready entries=%d bins=%d", colorIndex.Len(), colorIndexNBin*colorIndexNBin*colorIndexNBin)
+
 	bounds := srcimg.Bounds()
 
 	startx := bounds.Min.X
@@ -706,7 +716,7 @@ func genTarget(srcimg image.Image, target string, workernum int, database string
 
 	wp := NewWorkerPool(workernum, workernum*4, func(gi GenInfo) {
 		defer done.Add(1)
-		genTargetPixel(gi.c, gi.x, gi.y, dst, db, bucketName, pixelsize, scalealg, cachemap, &cached)
+		genTargetPixel(gi.c, gi.x, gi.y, dst, colorIndex, pixelsize, scalealg, cachemap, &cached)
 	})
 
 	for y := starty; y < endy; y++ {
@@ -758,41 +768,8 @@ func genTarget(srcimg image.Image, target string, workernum int, database string
 	return nil
 }
 
-func findMatchingImages(db *bolt.DB, bucketName string, scalealg string, pixelsize int, src color.RGBA) []image.Image {
-	mindiff := math.MaxFloat64
-	var mindiffnames []string
-	var minfi FileInfo
-
-	_ = db.View(func(tx *bolt.Tx) error {
-		b := tx.Bucket([]byte(bucketName))
-		_ = b.ForEach(func(k, v []byte) error {
-			bBuf := bytes.NewBuffer(v)
-			dec := gob.NewDecoder(bBuf)
-			var fi FileInfo
-			err := dec.Decode(&fi)
-			if err != nil {
-				loggo.Error("gen_target_pixel database Decode fail %s %s", string(k), err)
-				os.Exit(1)
-			}
-
-			if minfi.R == fi.R && minfi.G == fi.G && minfi.B == fi.B {
-				mindiffnames = append(mindiffnames, fi.Filename)
-				return nil
-			}
-
-			tmp := color.RGBA{fi.R, fi.G, fi.B, 0}
-			diff := common.ColorDistance(src, tmp)
-			if diff < mindiff {
-				mindiff = diff
-				mindiffnames = mindiffnames[:0]
-				mindiffnames = append(mindiffnames, fi.Filename)
-				minfi = fi
-			}
-
-			return nil
-		})
-		return nil
-	})
+func findMatchingImages(colorIndex *ColorIndex, scalealg string, pixelsize int, src color.RGBA) []image.Image {
+	mindiffnames := colorIndex.NearestFilenames(src)
 
 	var result []image.Image
 	scale := getScaler(scalealg)
@@ -821,7 +798,7 @@ func findMatchingImages(db *bolt.DB, bucketName string, scalealg string, pixelsi
 	return result
 }
 
-func genTargetPixel(src color.RGBA, x int, y int, dst *image.RGBA, db *bolt.DB, bucketName string, pixelsize int, scalealg string, cachemap *sync.Map, cached *atomic.Int32) {
+func genTargetPixel(src color.RGBA, x int, y int, dst *image.RGBA, colorIndex *ColorIndex, pixelsize int, scalealg string, cachemap *sync.Map, cached *atomic.Int32) {
 	var minimgs []image.Image
 
 	key := makeString(src.R, src.G, src.B)
@@ -839,14 +816,14 @@ func genTargetPixel(src color.RGBA, x int, y int, dst *image.RGBA, db *bolt.DB, 
 			ci.lock.Lock()
 			minimgs = ci.img
 			if len(minimgs) == 0 {
-				minimgs = findMatchingImages(db, bucketName, scalealg, pixelsize, src)
+				minimgs = findMatchingImages(colorIndex, scalealg, pixelsize, src)
 				ci.img = minimgs
 			} else {
 				cached.Add(1)
 			}
 			ci.lock.Unlock()
 		} else {
-			minimgs = findMatchingImages(db, bucketName, scalealg, pixelsize, src)
+			minimgs = findMatchingImages(colorIndex, scalealg, pixelsize, src)
 		}
 	} else {
 		cached.Add(1)
