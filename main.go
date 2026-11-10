@@ -43,7 +43,16 @@ func main() {
 	libname := flag.String("libname", "default", "image lib name in database")
 	srcsize := flag.Int("srcsize", 128, "src image auto scale pixel size")
 
+	avoidRepeat := flag.Int("avoid-repeat", 0, "avoid repeated filenames within tile radius (0 disables; 1 includes diagonals)")
+	colorSpace := flag.String("color-space", "rgb", "matching color space: rgb or lab (D65 CIE76)")
+	colorAdjust := flag.Float64("color-adjust", 0, "tile color correction strength 0..1 (0 disables; max shift 32 levels)")
+
 	flag.Parse()
+	options := MosaicOptions{AvoidRepeat: *avoidRepeat, ColorSpace: *colorSpace, ColorAdjust: *colorAdjust}
+	if err := options.validate(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 
 	if *src == "" || *target == "" || *lib == "" {
 		fmt.Println("need src target lib")
@@ -86,7 +95,7 @@ func main() {
 		loggo.Error("load_lib failed: %v", err)
 		os.Exit(1)
 	}
-	err = genTarget(srcimg, *target, *worker, *database, *pixelsize, *maxsize, *scalealg, *libname, cachemap)
+	err = genTarget(srcimg, *target, *worker, *database, *pixelsize, *maxsize, *scalealg, *libname, cachemap, options)
 	if err != nil {
 		loggo.Error("gen_target failed: %v", err)
 		os.Exit(1)
@@ -213,7 +222,6 @@ type FileInfo struct {
 	Hash     string
 }
 
-
 type ColorData struct {
 	file int
 	r    uint8
@@ -282,7 +290,7 @@ func loadLib(lib string, workernum int, database string, pixelsize int, scalealg
 			bBuf := bytes.NewBuffer(lf.v)
 			dec := gob.NewDecoder(bBuf)
 			var fi FileInfo
-			err = dec.Decode(&fi)
+			err := dec.Decode(&fi)
 			if err != nil {
 				loggo.Error("load_lib Open database Decode fail %s %s %s", database, string(lf.k), err)
 				lock.Lock()
@@ -292,8 +300,8 @@ func loadLib(lib string, workernum int, database string, pixelsize int, scalealg
 			}
 
 			osfi, err := os.Stat(fi.Filename)
-			if err != nil && os.IsNotExist(err) {
-				loggo.Error("load_lib Open Filename IsNotExist, need delete %s %s %s", database, fi.Filename, err)
+			if err != nil {
+				loggo.Error("load_lib Stat Filename failed, need delete %s %s %s", database, fi.Filename, err)
 				lock.Lock()
 				needDel = append(needDel, string(lf.k))
 				lock.Unlock()
@@ -661,7 +669,14 @@ func saveToDatabase(results <-chan FileInfo, db *bolt.DB, saveCount *atomic.Int3
 	flush()
 }
 
-func genTarget(srcimg image.Image, target string, workernum int, database string, pixelsize int, maxsize int, scalealg string, libname string, cachemap *sync.Map) error {
+func genTarget(srcimg image.Image, target string, workernum int, database string, pixelsize int, maxsize int, scalealg string, libname string, cachemap *sync.Map, options ...MosaicOptions) error {
+	var opts MosaicOptions
+	if len(options) > 0 {
+		opts = options[0]
+	}
+	if err := opts.validate(); err != nil {
+		return err
+	}
 	loggo.Info("gen_target %s", target)
 
 	db, err := bolt.Open(database, 0600, nil)
@@ -708,41 +723,47 @@ func genTarget(srcimg image.Image, target string, workernum int, database string
 
 	dst := image.NewRGBA(image.Rectangle{image.Point{0, 0}, image.Point{lenx, leny}})
 
-	type GenInfo struct {
-		x int
-		y int
-		c color.RGBA
-	}
+	if opts.enabled() {
+		if err := renderPlanned(srcimg, dst, colorIndex, workernum, pixelsize, scalealg, opts); err != nil {
+			return err
+		}
+	} else {
+		type GenInfo struct {
+			x int
+			y int
+			c color.RGBA
+		}
 
-	wp := NewWorkerPool(workernum, workernum*4, func(gi GenInfo) {
-		defer done.Add(1)
-		genTargetPixel(gi.c, gi.x, gi.y, dst, colorIndex, pixelsize, scalealg, cachemap, &cached)
-	})
+		wp := NewWorkerPool(workernum, workernum*4, func(gi GenInfo) {
+			defer done.Add(1)
+			genTargetPixel(gi.c, gi.x, gi.y, dst, colorIndex, pixelsize, scalealg, cachemap, &cached)
+		})
 
-	for y := starty; y < endy; y++ {
-		for x := startx; x < endx; x++ {
-			r, g, b, _ := srcimg.At(x, y).RGBA()
-			r, g, b = r>>8, g>>8, b>>8
+		for y := starty; y < endy; y++ {
+			for x := startx; x < endx; x++ {
+				r, g, b, _ := srcimg.At(x, y).RGBA()
+				r, g, b = r>>8, g>>8, b>>8
 
-			wp.Submit(GenInfo{x: x, y: y, c: color.RGBA{uint8(r), uint8(g), uint8(b), 0}})
+				wp.Submit(GenInfo{x: x, y: y, c: color.RGBA{uint8(r), uint8(g), uint8(b), 0}})
 
-			if time.Since(last) >= time.Second {
-				last = time.Now()
-				elapsedSec := float64(time.Since(begin)) / float64(time.Second)
-				curDone := done.Load()
-				speed := float64(curDone) / elapsedSec
-				left := ""
-				if speed > 0 {
-					left = time.Duration(int64(float64(total-int(curDone))/speed) * int64(time.Second)).String()
+				if time.Since(last) >= time.Second {
+					last = time.Now()
+					elapsedSec := float64(time.Since(begin)) / float64(time.Second)
+					curDone := done.Load()
+					speed := float64(curDone) / elapsedSec
+					left := ""
+					if speed > 0 {
+						left = time.Duration(int64(float64(total-int(curDone))/speed) * int64(time.Second)).String()
+					}
+					curCached := cached.Load()
+					loggo.Info("gen speed=%.2f/s percent=%d%% time=%s progress=%d/%d cached=%d cached-percent=%d%%",
+						speed, int(curDone)*100/total, left, curDone, total, curCached, int(curCached)*100/total)
 				}
-				curCached := cached.Load()
-				loggo.Info("gen speed=%.2f/s percent=%d%% time=%s progress=%d/%d cached=%d cached-percent=%d%%",
-					speed, int(curDone)*100/total, left, curDone, total, curCached, int(curCached)*100/total)
 			}
 		}
-	}
 
-	wp.Stop()
+		wp.Stop()
+	}
 
 	loggo.Info("gen_target gen pixel ok %s", target)
 	loggo.Info("gen_target start write file %s", target)

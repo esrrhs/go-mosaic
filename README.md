@@ -58,6 +58,12 @@ docker run --rm -v $(pwd):/workspace go-mosaic:latest \
 
 ```text
 Usage of go-mosaic:
+  -avoid-repeat int
+      avoid repeated filenames within tile radius (0 disables; 1 includes diagonals)
+  -color-adjust float
+      tile color correction strength 0..1 (0 disables; max shift 32 levels)
+  -color-space string
+      matching color space: rgb or lab (D65 CIE76) (default "rgb")
   -checkhash
     	check database pic hash (default true)
   -database string
@@ -81,6 +87,25 @@ Usage of go-mosaic:
   -worker int
     	worker thread num (default 12)
 ```
+
+## Optional tile variety and color matching
+
+All new effects are **off by default**: `-avoid-repeat 0 -color-space rgb -color-adjust 0` keeps the existing fast RGB bin index, cache, random tile choice and optional horizontal flip. No database migration or new dependencies are required.
+
+```bash
+# Avoid repeated source tiles in the immediate neighborhood (including diagonals)
+./go-mosaic -src input.png -target varied.png -lib ./test -avoid-repeat 1
+
+# Perceptual matching plus gentle color correction; effects may be used separately
+./go-mosaic -src input.png -target enhanced.png -lib ./test \
+  -avoid-repeat 1 -color-space lab -color-adjust 0.25
+```
+
+* **`-avoid-repeat N`** (integer, default **0**, must be nonnegative): exclude original filenames used within Chebyshev distance N of the current tile. `1` covers the eight surrounding positions; `2` covers a 5×5 neighborhood. Planning is sequential in row-major order before concurrent rendering, so filename choices do not depend on worker scheduling. Flipping a tile does not change its identity. The nearest *eligible* tile can have a different RGB color. If every filename is excluded (small libraries or large radius), fall back to the unfiltered nearest tile rather than fail; the log reports `repeat-fallbacks`. This is a greedy local constraint, not a global arrangement optimizer. Distinct files with identical contents are not deduplicated.
+* **`-color-space rgb|lab`** (default **rgb**): `lab` converts the stored average sRGB colors to D65 CIELAB and uses CIE76 Euclidean Delta E, **not** CIEDE2000. Lab and repeat-avoidance queries use an exact balanced k-d tree with bounds in the selected space, including filename exclusion; RGB bounds are never reused for Lab. Equal-distance ties in this planner are resolved by filename. Existing library averages (including the legacy premultiplied-alpha treatment) remain unchanged; this is Lab of average RGB, not average per-pixel Lab.
+* **`-color-adjust S`** (float **0..1**, default **0**): after resizing, shift each tile's straight sRGB channels toward the source pixel, using its alpha-weighted mean. Each shift is capped to ±32 levels **before** multiplying by S, then pixels are rounded and clamped to 0..255. Try **0.25** (at most 8 levels/channel); `1` permits at most 32. This is a small color cast correction, not a texture-destroying overlay, exposure correction, or guaranteed perceptual improvement. Alpha is preserved; fully transparent pixels stay transparent. Input/cached tiles are never modified. Zero bypasses correction entirely.
+
+Enhanced mode keeps a tile plan in memory and decodes tiles per rendering job to avoid an unbounded decoded-image cache; it may be slower than the default path, especially on slow storage. Random horizontal flips remain enabled, so full output pixels need not be identical between runs. Best results require a varied library: enforcing variety can select less similar colors. Increase `-pixelsize` for more tile detail, or lower `-srcsize` for a smaller output.
 
 ## Development
 

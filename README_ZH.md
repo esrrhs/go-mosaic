@@ -58,6 +58,12 @@ docker run --rm -v $(pwd):/workspace go-mosaic:latest \
 
 ```text
 Usage of go-mosaic:
+  -avoid-repeat int
+      avoid repeated filenames within tile radius (0 disables; 1 includes diagonals)
+  -color-adjust float
+      tile color correction strength 0..1 (0 disables; max shift 32 levels)
+  -color-space string
+      matching color space: rgb or lab (D65 CIE76) (default "rgb")
   -checkhash
     	check database pic hash (default true)
   -database string
@@ -81,6 +87,25 @@ Usage of go-mosaic:
   -worker int
     	worker thread num (default 12)
 ```
+
+## 可选的邻近去重与颜色匹配
+
+新增效果**默认全部关闭**：`-avoid-repeat 0 -color-space rgb -color-adjust 0` 保留原有的快速 RGB 分箱索引、缓存、随机选图和随机水平翻转。无需迁移数据库，也不引入新依赖。
+
+```bash
+# 避免紧邻区域（含对角线）重复使用同一张素材
+./go-mosaic -src input.png -target varied.png -lib ./test -avoid-repeat 1
+
+# 感知色彩匹配 + 轻度调色；三个选项也可以单独使用
+./go-mosaic -src input.png -target enhanced.png -lib ./test \
+  -avoid-repeat 1 -color-space lab -color-adjust 0.25
+```
+
+* **`-avoid-repeat N`**：非负整数，默认 **0**（关闭）。按切比雪夫距离排除半径 N 内已使用的原始文件名。`1` 对应周围八个位置，`2` 对应 5×5 区域。先按从上到下、从左到右的顺序规划，再并发渲染，文件选择不受协程执行顺序影响；翻转不改变素材身份。会选择最近的**可用**素材，候选不限于同一 RGB。若图库太小或半径太大，所有文件均被排除，则退回不去重的最近素材，日志中的 `repeat-fallbacks` 记录回退次数。这是局部贪心规划，不是全局最优排布；内容相同但文件名不同的素材不视为同一张。
+* **`-color-space rgb|lab`**：默认 **rgb**。`lab` 将库中已存储的平均 sRGB 转为 D65 CIELAB，以 CIE76 欧氏 Delta E 匹配，**不是** CIEDE2000。Lab 或去重查询使用对应色彩空间中的精确平衡 k-d 树，支持排除文件名；不把 RGB 剪枝界限用于 Lab。此规划器中距离相同按文件名决定。原有平均色计算（包括透明像素预乘 alpha 的处理）不变；采用的是“平均 RGB 转 Lab”，而非“逐像素 Lab 的平均值”。
+* **`-color-adjust S`**：浮点数 **0..1**，默认 **0**（不调色）。素材缩放后，以 alpha 加权平均色为基准，向源像素颜色轻微平移非预乘 sRGB 通道。每通道偏移先限制在 **±32** 色阶，再乘 S，最终像素四舍五入并裁剪到 0..255。建议从 **0.25**（每通道最多 8 色阶）开始；`1` 最多偏移 32 色阶。这只是轻度色偏校正，不是覆盖原图、曝光校正，也不保证视觉上一定改善。保留 alpha，全透明像素仍透明，不修改输入或共享缓存的图片。设为 0 完全跳过调色。
+
+增强模式在内存中保存素材排布，并按渲染任务解码素材，避免无限增长的解码图片缓存；特别在慢磁盘上可能比默认模式慢。随机水平翻转仍开启，因此不同运行的输出像素不一定完全相同。去重可能选择色差更大的素材，建议准备丰富的图库。可增大 `-pixelsize` 查看素材细节，或减小 `-srcsize` 控制输出尺寸。
 
 ## 开发与测试
 
