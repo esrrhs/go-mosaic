@@ -12,7 +12,13 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        go-version: [ "1.22.x", "1.23.x", "1.24.x" ]
+        # go.mod requires Go 1.26. GOTOOLCHAIN=local makes each matrix
+        # entry test that exact major instead of auto-downloading another.
+        # 1.27.x is the current newer supported release that still builds
+        # this module. Older 1.22–1.24 toolchains cannot compile it as-is.
+        go-version: [ "1.26.x", "1.27.x" ]
+    env:
+      GOTOOLCHAIN: local
 
     steps:
       - name: Checkout repository

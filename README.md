@@ -16,7 +16,7 @@ go-mosaic is a high-performance command-line tool for making photo mosaics (mont
 
 * **High Performance Concurrency**: Concurrent multi-worker design for loading, resizing, and pixel mapping across multi-core CPUs.
 * **Modern Embedded Database**: Powered by `bbolt` embedded key-value storage with caching, change detection, and hash validation.
-* **Modern Go Tooling**: Written for Go 1.22+, completely race-condition free (verified with `go test -race`), with unit and integration test coverage.
+* **Modern Go Tooling**: Written for Go 1.26+, completely race-condition free (verified with `go test -race`), with unit and integration test coverage.
 * **Multi-Platform Support**: Ready for Linux, macOS (including Apple Silicon M-series), Windows, and FreeBSD, along with a minimal multi-stage Docker image.
 
 ## Quick Start
@@ -105,7 +105,7 @@ All new effects are **off by default**: `-avoid-repeat 0 -color-space rgb -color
 * **`-color-space rgb|lab`** (default **rgb**): `lab` converts the stored average sRGB colors to D65 CIELAB and uses CIE76 Euclidean Delta E, **not** CIEDE2000. Lab and repeat-avoidance queries use an exact balanced k-d tree with bounds in the selected space, including filename exclusion; RGB bounds are never reused for Lab. Equal-distance ties in this planner are resolved by filename. Existing library averages (including the legacy premultiplied-alpha treatment) remain unchanged; this is Lab of average RGB, not average per-pixel Lab.
 * **`-color-adjust S`** (float **0..1**, default **0**): after resizing, shift each tile's straight sRGB channels toward the source pixel, using its alpha-weighted mean. Each shift is capped to ±32 levels **before** multiplying by S, then pixels are rounded and clamped to 0..255. Try **0.25** (at most 8 levels/channel); `1` permits at most 32. This is a small color cast correction, not a texture-destroying overlay, exposure correction, or guaranteed perceptual improvement. Alpha is preserved; fully transparent pixels stay transparent. Input/cached tiles are never modified. Zero bypasses correction entirely.
 
-Enhanced mode keeps a tile plan in memory and decodes tiles per rendering job to avoid an unbounded decoded-image cache; it may be slower than the default path, especially on slow storage. Random horizontal flips remain enabled, so full output pixels need not be identical between runs. Best results require a varied library: enforcing variety can select less similar colors. Increase `-pixelsize` for more tile detail, or lower `-srcsize` for a smaller output.
+Enhanced mode keeps a tile plan in memory and caches decoded, resized tiles by original filename, up to 256 MiB of pixel data, evicting least-recently used entries so a huge library is not kept fully uncompressed. Color correction and flipping always copy before writing, so cached images are never modified. The default RGB path is unchanged. Enhanced generation can still be slower than default RGB matching, especially on a cold disk cache or when almost every tile is unique. Random horizontal flips remain enabled, so full output pixels need not be identical between runs. Best results require a varied library: enforcing variety can select less similar colors. Increase `-pixelsize` for more tile detail, or lower `-srcsize` for a smaller output.
 
 ## Development
 

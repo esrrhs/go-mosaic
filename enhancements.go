@@ -5,7 +5,6 @@ import (
 	"image"
 	"image/color"
 	"math"
-	"os"
 	"sort"
 	"sync"
 
@@ -243,17 +242,16 @@ func adjustTile(src image.Image, target color.RGBA, strength float64) image.Imag
 	return dst
 }
 
-func renderPlannedTile(plan tilePlan, pixelsize int, scalealg string, strength float64) (image.Image, error) {
-	f, err := os.Open(plan.filename)
-	if err != nil {
-		return nil, err
+func renderPlannedTile(plan tilePlan, pixelsize int, scalealg string, strength float64, cache *decodedTileCache) (image.Image, error) {
+	var (
+		tile image.Image
+		err  error
+	)
+	if cache != nil {
+		tile, err = cache.get(plan.filename)
+	} else {
+		tile, err = loadPreparedTile(plan.filename, pixelsize, scalealg)
 	}
-	tile, _, err := image.Decode(f)
-	_ = f.Close()
-	if err != nil {
-		return nil, err
-	}
-	tile, err = calcImg(tile, plan.filename, getScaler(scalealg), pixelsize)
 	if err != nil {
 		return nil, err
 	}
@@ -270,18 +268,24 @@ func renderPlannedTile(plan tilePlan, pixelsize int, scalealg string, strength f
 	}
 	return tile, nil
 }
+
 func renderPlanned(src image.Image, dst *image.RGBA, idx *ColorIndex, workers, pixelsize int, scalealg string, opts MosaicOptions) error {
+	return renderPlannedWithCache(src, dst, idx, workers, pixelsize, scalealg, opts, defaultTileCacheMaxBytes)
+}
+
+func renderPlannedWithCache(src image.Image, dst *image.RGBA, idx *ColorIndex, workers, pixelsize int, scalealg string, opts MosaicOptions, cacheBytes int64) error {
 	plans, fallbacks, err := planTiles(src, idx, opts)
 	if err != nil {
 		return err
 	}
-	loggo.Info("gen_target planned tiles=%d repeat-fallbacks=%d", len(plans), fallbacks)
+	cache := newDecodedTileCache(pixelsize, scalealg, cacheBytes)
+	loggo.Info("gen_target planned tiles=%d repeat-fallbacks=%d tile-cache-max=%dM", len(plans), fallbacks, cacheBytes/1024/1024)
 	var firstErr error
 	var once sync.Once
-	// Decode per worker/job instead of keeping an unbounded cache of every tile.
-	// Only this job owns its tile; writes to dst occupy disjoint pixel rectangles.
+	// Shared cache of prepared tiles; each job copies before adjust/flip.
+	// Writes to dst occupy disjoint pixel rectangles.
 	wp := NewWorkerPool(workers, max(1, workers)*4, func(p tilePlan) {
-		tile, err := renderPlannedTile(p, pixelsize, scalealg, opts.ColorAdjust)
+		tile, err := renderPlannedTile(p, pixelsize, scalealg, opts.ColorAdjust, cache)
 		if err != nil {
 			once.Do(func() { firstErr = fmt.Errorf("render %s: %w", p.filename, err) })
 			return
@@ -292,5 +296,7 @@ func renderPlanned(src image.Image, dst *image.RGBA, idx *ColorIndex, workers, p
 		wp.Submit(p)
 	}
 	wp.Stop()
+	hits, misses, evictions, used := cache.stats()
+	loggo.Info("gen_target tile cache hits=%d misses=%d evictions=%d used=%dK", hits, misses, evictions, used/1024)
 	return firstErr
 }

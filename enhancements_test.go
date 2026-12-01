@@ -381,7 +381,7 @@ func TestEnhancedIntegrationAndDefaults(t *testing.T) {
 		im := readPNG(t, out)
 		var pixels []color.NRGBA
 		for _, p := range plan {
-			tile, err := renderPlannedTile(p, 4, "NearestNeighbor", opts.ColorAdjust)
+			tile, err := renderPlannedTile(p, 4, "NearestNeighbor", opts.ColorAdjust, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
